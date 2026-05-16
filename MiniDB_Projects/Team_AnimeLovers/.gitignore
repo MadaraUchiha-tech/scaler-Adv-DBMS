@@ -1,0 +1,7 @@
+build/
+*.o
+*.a
+*.db
+*.wal
+b.db
+t1.* t2.* t3.*
