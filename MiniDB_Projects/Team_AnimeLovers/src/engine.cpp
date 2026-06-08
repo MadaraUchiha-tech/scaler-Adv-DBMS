@@ -237,8 +237,110 @@ bool Database::row_matches(const Table &t, const std::vector<Value> &row,
   return true;
 }
 
-// ---- SELECT (added in a later commit) ----
-Result Database::do_select(Stmt &s) { (void)s; return {false, "SELECT not yet implemented", true, {}, {}, ""}; }
+// ---- SELECT (optimizer + executor) ----
+Result Database::do_select(Stmt &s) {
+  Result r; r.query = true;
+  auto it = tables_.find(s.table);
+  if (it == tables_.end()) return {false, "no such table: " + s.table, false, {}, {}, ""};
+  Table &t = it->second;
+
+  bool autoc = !cur_; Txn local{}; Txn *tx = cur_ ? cur_.get() : &local;
+  if (autoc) { tx->id = next_txn_++; tx->read_ts = tx->id; }
+
+  std::string pkname = t.schema.cols[t.schema.pk].name;
+
+  // ---- choose access path for the base table (cost-based, simplified) ----
+  std::vector<std::vector<Value>> base; // candidate rows from base table
+  std::string method = "SeqScan";
+  // equality on pk -> index point lookup
+  const Cond *eq = nullptr; long lo = LONG_MIN, hi = LONG_MAX; bool hasrange = false;
+  for (const Cond &c : s.where) {
+    if ((!qual(c.col).empty() && qual(c.col) != t.name)) continue;
+    if (bare(c.col) != pkname) continue;
+    if (c.op == Op::EQ) eq = &c;
+    else if (t.schema.cols[t.schema.pk].type == Type::INT) {
+      if (c.op == Op::GT || c.op == Op::GE) { lo = c.val.i; hasrange = true; }
+      if (c.op == Op::LT || c.op == Op::LE) { hi = c.val.i; hasrange = true; }
+    }
+  }
+  auto fetch = [&](RID rid) { std::string rec; if (t.heap->get(rid, rec)) base.push_back(decode(t.schema, rec)); };
+  if (eq) {
+    method = "IndexScan(point)";
+    RID rid; if (t.index->search(eq->val, rid)) fetch(rid);
+  } else if (hasrange) {
+    method = "IndexScan(range)";
+    for (RID rid : t.index->range(Value(lo), Value(hi))) fetch(rid);
+  } else {
+    t.heap->scan([&](RID, const std::string &rec) { base.push_back(decode(t.schema, rec)); });
+  }
+  // filter + shared locks
+  std::vector<std::vector<Value>> brows;
+  for (auto &row : base) {
+    if (!row_matches(t, row, s.where, "")) continue;
+    locks_.lock(tx, t.name + ":" + row[t.schema.pk].str(), false);
+    brows.push_back(row);
+  }
+
+  // ---- build full column list + rows (with join if present) ----
+  std::vector<std::string> cols;
+  std::vector<std::vector<Value>> out;
+  if (!s.has_join) {
+    for (auto &c : t.schema.cols) cols.push_back(c.name);
+    out = brows;
+    r.plan = "Plan: " + method + " on " + t.name + " (rows=" + std::to_string(t.rows) + ")";
+  } else {
+    Table &u = tables_.at(s.join_table);
+    for (auto &c : t.schema.cols) cols.push_back(t.name + "." + c.name);
+    for (auto &c : u.schema.cols) cols.push_back(u.name + "." + c.name);
+    // join column on the inner (u) side
+    std::string uleft = bare(s.join_left), uright = bare(s.join_right);
+    std::string ujoin = (u.schema.index_of(uleft) >= 0) ? uleft : uright;
+    std::string tjoin = (ujoin == uleft) ? uright : uleft;
+    int tjoin_idx = t.schema.index_of(bare(tjoin));
+    bool inner_pk = (u.schema.index_of(ujoin) == u.schema.pk);
+    for (auto &lrow : brows) {
+      Value key = lrow[tjoin_idx];
+      auto emit = [&](std::vector<Value> rrow) {
+        if (!row_matches(u, rrow, s.where, "")) return;
+        std::vector<Value> combo = lrow;
+        combo.insert(combo.end(), rrow.begin(), rrow.end());
+        out.push_back(combo);
+      };
+      if (inner_pk) { // index nested-loop
+        RID rid; std::string rec;
+        if (u.index->search(key, rid) && u.heap->get(rid, rec)) emit(decode(u.schema, rec));
+      } else {        // plain nested-loop scan of inner
+        u.heap->scan([&](RID, const std::string &rec) {
+          std::vector<Value> rrow = decode(u.schema, rec);
+          if (rrow[u.schema.index_of(ujoin)].cmp(key) == 0) emit(rrow);
+        });
+      }
+    }
+    r.plan = "Plan: " + std::string(inner_pk ? "IndexNestedLoopJoin" : "NestedLoopJoin") +
+             "\n  outer: " + method + " on " + t.name +
+             "\n  inner: " + (inner_pk ? "IndexProbe(pk)" : "SeqScan") + " on " + u.name;
+  }
+
+  if (autoc) locks_.release_all(tx);
+
+  // ---- projection ----
+  if (s.star || s.select_cols.empty()) { r.cols = cols; r.rows = out; }
+  else {
+    std::vector<int> pick;
+    for (auto &sc : s.select_cols) {
+      int found = -1;
+      for (size_t i = 0; i < cols.size(); i++)
+        if (cols[i] == sc || bare(cols[i]) == bare(sc)) { found = (int)i; break; }
+      if (found < 0) return {false, "unknown column: " + sc, false, {}, {}, ""};
+      pick.push_back(found); r.cols.push_back(bare(sc));
+    }
+    for (auto &row : out) {
+      std::vector<Value> pr; for (int i : pick) pr.push_back(row[i]); r.rows.push_back(pr);
+    }
+  }
+  r.msg = std::to_string(r.rows.size()) + " row(s)";
+  return r;
+}
 
 // ---- pretty-print a result as an ASCII table ----
 std::string format(const Result &r) {
