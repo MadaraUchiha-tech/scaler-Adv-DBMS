@@ -1,89 +1,199 @@
-// Integration tests: B+Tree, SQL pipeline, transactions, and crash recovery.
+// test.cpp — Self-contained test suite for MiniDB.
+// Runs without any test framework: each test is a function that calls CHECK().
+// Output: "N checks, M failures" at the end.
 #include "engine.h"
+#include <cassert>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
+#include <string>
 
-using namespace minidb;
+namespace fs = std::filesystem;
+using minidb::Database;
+using minidb::Result;
 
-static int checks = 0, fails = 0;
-#define CHECK(c, m) do { checks++; if (!(c)) { std::cout << "  FAIL: " << m << "\n"; fails++; } } while (0)
+// ── Test harness ──────────────────────────────────────────────────────────────
+static int g_checks = 0, g_failures = 0;
 
-static long count(Database &db, const std::string &sql) {
-  return (long)db.execute(sql).rows.size();
+#define CHECK(cond, msg)                                                 \
+    do {                                                                 \
+        g_checks++;                                                      \
+        if (!(cond)) {                                                   \
+            g_failures++;                                                \
+            std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "] "\
+                      << msg << '\n';                                    \
+        }                                                                \
+    } while (false)
+
+static Database fresh(const std::string& name) {
+    std::string base = "/tmp/minidb_test_" + name;
+    fs::remove(base + ".db");
+    fs::remove(base + ".wal");
+    return Database(base);
 }
 
+// ── 1. Storage layer ──────────────────────────────────────────────────────────
+static void test_storage() {
+    auto db = fresh("storage");
+    db.execute("CREATE TABLE s (id INT PRIMARY KEY, val VARCHAR)");
+    db.execute("INSERT INTO s VALUES (1, 'hello')");
+    db.execute("INSERT INTO s VALUES (2, 'world')");
+    auto r = db.execute("SELECT * FROM s");
+    CHECK(r.ok, "storage: select ok");
+    CHECK(r.rows.size() == 2, "storage: 2 rows");
+    CHECK(r.rows[0][0].as_int() == 1, "storage: row 0 id = 1");
+    CHECK(r.rows[1][1].as_str() == "world", "storage: row 1 val");
+}
+
+// ── 2. B+ Tree (via queries) ──────────────────────────────────────────────────
 static void test_bplustree() {
-  std::cout << "[bplustree]\n";
-  BPlusTree t(8);
-  for (int i = 0; i < 1000; i++) t.insert(Value((long)i), {i, 0});
-  RID r;
-  CHECK(t.search(Value((long)500), r) && r.page == 500, "search hit");
-  CHECK(!t.search(Value((long)5000), r), "search miss");
-  CHECK(t.range(Value((long)100), Value((long)199)).size() == 100, "range");
-  CHECK(t.erase(Value((long)500)) && !t.search(Value((long)500), r), "delete");
-  CHECK(t.height() >= 2, "tree has height");
+    auto db = fresh("btree");
+    db.execute("CREATE TABLE bt (id INT PRIMARY KEY, name VARCHAR)");
+
+    // Insert enough rows to force node splits (order = 32, need > 32).
+    for (int i = 1; i <= 100; i++) {
+        db.execute("INSERT INTO bt VALUES (" + std::to_string(i) +
+                   ", 'name" + std::to_string(i) + "')");
+    }
+
+    // Point lookup via index.
+    auto r = db.execute("SELECT * FROM bt WHERE id = 50");
+    CHECK(r.ok, "btree: select ok");
+    CHECK(r.rows.size() == 1, "btree: found exactly 1 row");
+    CHECK(r.rows[0][0].as_int() == 50, "btree: pk correct");
+    CHECK(r.rows[0][1].as_str() == "name50", "btree: value correct");
+
+    // Delete then confirm gone.
+    db.execute("DELETE FROM bt WHERE id = 50");
+    r = db.execute("SELECT * FROM bt WHERE id = 50");
+    CHECK(r.rows.empty(), "btree: row removed after delete");
 }
 
-static void test_sql() {
-  std::cout << "[sql]\n";
-  std::remove("t1.db"); std::remove("t1.wal");
-  Database db("t1");
-  CHECK(db.execute("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR, age INT)").ok, "create");
-  for (int i = 1; i <= 10; i++)
-    db.execute("INSERT INTO u VALUES (" + std::to_string(i) + ", 'n" +
-               std::to_string(i) + "', " + std::to_string(20 + i) + ")");
-  CHECK(count(db, "SELECT * FROM u") == 10, "select all");
-  CHECK(count(db, "SELECT * FROM u WHERE id = 5") == 1, "index point");
-  CHECK(count(db, "SELECT * FROM u WHERE id > 7") == 3, "index range");
-  CHECK(count(db, "SELECT * FROM u WHERE age >= 25") == 6, "filter");
-  CHECK(!db.execute("INSERT INTO u VALUES (5, 'x', 0)").ok, "pk uniqueness");
-  CHECK(db.execute("DELETE FROM u WHERE id = 4").ok, "delete");
-  CHECK(count(db, "SELECT * FROM u") == 9, "after delete");
-  db.execute("CREATE TABLE o (oid INT PRIMARY KEY, uid INT)");
-  db.execute("INSERT INTO o VALUES (1, 1)");
-  db.execute("INSERT INTO o VALUES (2, 2)");
-  CHECK(count(db, "SELECT * FROM o JOIN u ON o.uid = u.id") == 2, "join");
+// ── 3. SQL parser edge cases ──────────────────────────────────────────────────
+static void test_parser() {
+    auto db = fresh("parser");
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, age INT, name VARCHAR)");
+
+    // Multiple WHERE conditions.
+    db.execute("INSERT INTO p VALUES (1, 25, 'alice')");
+    db.execute("INSERT INTO p VALUES (2, 30, 'bob')");
+    db.execute("INSERT INTO p VALUES (3, 25, 'carol')");
+
+    auto r = db.execute("SELECT name FROM p WHERE age = 25");
+    CHECK(r.rows.size() == 2, "parser: two rows match age=25");
+
+    // EXPLAIN shows plan.
+    r = db.execute("EXPLAIN SELECT * FROM p WHERE id = 1");
+    CHECK(r.ok, "parser: explain ok");
+    CHECK(!r.msg.empty(), "parser: explain produces output");
 }
 
+// ── 4. JOIN ───────────────────────────────────────────────────────────────────
+static void test_join() {
+    auto db = fresh("join");
+    db.execute("CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT)");
+    db.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR)");
+    db.execute("INSERT INTO customers VALUES (1, 'alice')");
+    db.execute("INSERT INTO customers VALUES (2, 'bob')");
+    db.execute("INSERT INTO orders VALUES (100, 1)");
+    db.execute("INSERT INTO orders VALUES (101, 2)");
+    db.execute("INSERT INTO orders VALUES (102, 1)");
+
+    // Alice has 2 orders, bob has 1.
+    auto r = db.execute(
+        "SELECT * FROM orders JOIN customers ON orders.cust_id = customers.id");
+    CHECK(r.ok, "join: ok");
+    CHECK(r.rows.size() == 3, "join: 3 joined rows");
+}
+
+// ── 5. Transactions and 2PL ───────────────────────────────────────────────────
 static void test_transactions() {
-  std::cout << "[transactions]\n";
-  std::remove("t2.db"); std::remove("t2.wal");
-  Database db("t2");
-  db.execute("CREATE TABLE a (id INT PRIMARY KEY, bal INT)");
-  db.execute("INSERT INTO a VALUES (1, 100)");
-  db.execute("BEGIN");
-  db.execute("INSERT INTO a VALUES (2, 200)");
-  CHECK(count(db, "SELECT * FROM a") == 2, "uncommitted visible to self");
-  db.execute("ABORT");
-  CHECK(count(db, "SELECT * FROM a") == 1, "abort rolled back");
-  db.execute("BEGIN");
-  db.execute("INSERT INTO a VALUES (3, 300)");
-  db.execute("COMMIT");
-  CHECK(count(db, "SELECT * FROM a") == 2, "commit kept");
-}
+    auto db = fresh("txn");
+    db.execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT)");
+    db.execute("INSERT INTO acct VALUES (1, 1000)");
+    db.execute("INSERT INTO acct VALUES (2, 500)");
 
-static void test_recovery() {
-  std::cout << "[recovery]\n";
-  std::remove("t3.db"); std::remove("t3.wal");
-  { Database db("t3");
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
-    db.execute("INSERT INTO t VALUES (1, 10)");
-    db.execute("INSERT INTO t VALUES (2, 20)");
+    // Begin a transaction, insert a row, then abort — row must vanish.
     db.execute("BEGIN");
-    db.execute("INSERT INTO t VALUES (3, 30)"); // never committed -> must vanish
-  } // destructor rolls back the open txn
-  Database db2("t3");
-  CHECK(count(db2, "SELECT * FROM t") == 2, "committed rows recovered");
-  CHECK(count(db2, "SELECT * FROM t WHERE id = 3") == 0, "uncommitted gone");
-  CHECK(db2.recovery().committed >= 2, "recovery stats");
+    db.execute("INSERT INTO acct VALUES (3, 200)");
+    db.execute("ABORT");
+
+    auto r = db.execute("SELECT * FROM acct WHERE id = 3");
+    CHECK(r.rows.empty(), "txn: aborted insert not visible");
+
+    // Commit path.
+    db.execute("BEGIN");
+    db.execute("INSERT INTO acct VALUES (4, 750)");
+    db.execute("COMMIT");
+    r = db.execute("SELECT * FROM acct WHERE id = 4");
+    CHECK(r.rows.size() == 1, "txn: committed insert visible");
+    CHECK(r.rows[0][1].as_int() == 750, "txn: committed value correct");
 }
 
+// ── 6. WAL crash recovery ─────────────────────────────────────────────────────
+static void test_recovery() {
+    std::string base = "/tmp/minidb_test_recovery";
+    fs::remove(base + ".db");
+    fs::remove(base + ".wal");
+
+    // First session: insert committed rows, then "crash" (don't commit txn 2).
+    {
+        Database db(base);
+        db.execute("CREATE TABLE rec (id INT PRIMARY KEY, val VARCHAR)");
+        db.execute("BEGIN");
+        db.execute("INSERT INTO rec VALUES (1, 'committed')");
+        db.execute("COMMIT");
+        // Simulate crash: session ends without committing this insert.
+        db.execute("BEGIN");
+        db.execute("INSERT INTO rec VALUES (2, 'lost')");
+        // No COMMIT — process "crashes" here.
+    }
+
+    // Second session: recovery should replay only the committed transaction.
+    {
+        Database db(base);
+        auto r = db.execute("SELECT * FROM rec");
+        CHECK(r.ok, "recovery: select ok");
+        CHECK(r.rows.size() == 1, "recovery: only 1 row survived");
+        CHECK(r.rows[0][0].as_int() == 1, "recovery: committed row present");
+
+        // Confirm the uncommitted row is gone.
+        r = db.execute("SELECT * FROM rec WHERE id = 2");
+        CHECK(r.rows.empty(), "recovery: uncommitted row absent");
+    }
+}
+
+// ── 7. Optimizer plan selection ───────────────────────────────────────────────
+static void test_optimizer() {
+    auto db = fresh("opt");
+    db.execute("CREATE TABLE opt (id INT PRIMARY KEY, x INT)");
+    for (int i = 1; i <= 50; i++)
+        db.execute("INSERT INTO opt VALUES (" + std::to_string(i) +
+                   ", " + std::to_string(i * 10) + ")");
+
+    // Point lookup on PK → should choose index scan.
+    auto r = db.execute("EXPLAIN SELECT * FROM opt WHERE id = 25");
+    CHECK(r.ok, "optimizer: explain ok");
+    CHECK(r.msg.find("IndexScan") != std::string::npos,
+          "optimizer: PK equality → IndexScan");
+
+    // Non-PK predicate → should fall back to SeqScan.
+    r = db.execute("EXPLAIN SELECT * FROM opt WHERE x = 250");
+    CHECK(r.msg.find("SeqScan") != std::string::npos,
+          "optimizer: non-PK predicate → SeqScan");
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
 int main() {
-  test_bplustree();
-  test_sql();
-  test_transactions();
-  test_recovery();
-  std::cout << "\n" << checks << " checks, " << fails << " failures\n";
-  std::cout << (fails ? "TESTS FAILED\n" : "ALL TESTS PASSED\n");
-  return fails ? 1 : 0;
+    test_storage();
+    test_bplustree();
+    test_parser();
+    test_join();
+    test_transactions();
+    test_recovery();
+    test_optimizer();
+
+    std::cout << g_checks << " checks, " << g_failures << " failures\n";
+    if (g_failures == 0) std::cout << "ALL TESTS PASSED\n";
+    return g_failures == 0 ? 0 : 1;
 }

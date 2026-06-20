@@ -1,45 +1,60 @@
--- MiniDB demo (Team AnimeLovers)
--- Run: ./build/minidb --db /tmp/demo -f demo.sql
+-- MiniDB Demo Script — Team AnimeLovers
+-- Run with: ./build/minidb --db /tmp/demo -f demo.sql
+-- ─────────────────────────────────────────────────────────────────────────────
 
-CREATE TABLE characters (id INT PRIMARY KEY, name VARCHAR, power INT);
-CREATE TABLE battles (bid INT PRIMARY KEY, fighter INT);
+-- 1. Schema creation
+CREATE TABLE students (id INT PRIMARY KEY, name VARCHAR, age INT)
+CREATE TABLE courses  (id INT PRIMARY KEY, title VARCHAR)
+CREATE TABLE enroll   (id INT PRIMARY KEY, student_id INT, course_id INT)
 
-INSERT INTO characters VALUES (1, 'Naruto', 95);
-INSERT INTO characters VALUES (2, 'Sasuke', 94);
-INSERT INTO characters VALUES (3, 'Sakura', 70);
-INSERT INTO characters VALUES (4, 'Itachi', 97);
+-- 2. Insert data
+INSERT INTO students VALUES (1, 'Naruto',  17)
+INSERT INTO students VALUES (2, 'Sasuke',  17)
+INSERT INTO students VALUES (3, 'Sakura',  17)
+INSERT INTO students VALUES (4, 'Kakashi', 30)
 
-INSERT INTO battles VALUES (100, 1);
-INSERT INTO battles VALUES (101, 4);
+INSERT INTO courses VALUES (101, 'Ninjutsu')
+INSERT INTO courses VALUES (102, 'Genjutsu')
+INSERT INTO courses VALUES (103, 'Taijutsu')
 
--- full scan
-SELECT * FROM characters;
+INSERT INTO enroll VALUES (1, 1, 101)
+INSERT INTO enroll VALUES (2, 1, 103)
+INSERT INTO enroll VALUES (3, 2, 101)
+INSERT INTO enroll VALUES (4, 3, 102)
 
--- point lookup uses the B+Tree index
-EXPLAIN SELECT * FROM characters WHERE id = 4;
-SELECT name, power FROM characters WHERE id = 4;
+-- 3. Simple SELECT with WHERE (triggers index scan on PK)
+EXPLAIN SELECT * FROM students WHERE id = 2
+SELECT * FROM students WHERE id = 2
 
--- range scan on the primary key
-SELECT * FROM characters WHERE id > 1 AND id <= 3;
+-- 4. Sequential scan (non-PK predicate)
+EXPLAIN SELECT * FROM students WHERE age = 17
+SELECT name FROM students WHERE age = 17
 
--- filter on a non-key column (sequential scan)
-SELECT name FROM characters WHERE power > 90;
+-- 5. JOIN: which student is enrolled in which course?
+SELECT * FROM enroll JOIN students ON enroll.student_id = students.id
 
--- join (optimizer probes the inner table's primary-key index)
-EXPLAIN SELECT * FROM battles JOIN characters ON battles.fighter = characters.id;
-SELECT * FROM battles JOIN characters ON battles.fighter = characters.id;
+-- 6. Transaction: committed transfer
+BEGIN
+INSERT INTO students VALUES (5, 'Rock Lee', 17)
+COMMIT
+SELECT * FROM students WHERE id = 5
 
--- transaction rollback
-BEGIN;
-INSERT INTO characters VALUES (5, 'Kakashi', 88);
-ABORT;
-SELECT * FROM characters WHERE id = 5;
+-- 7. Transaction: aborted insert (row should not appear)
+BEGIN
+INSERT INTO students VALUES (99, 'Ghost', 0)
+ABORT
+SELECT * FROM students WHERE id = 99
 
--- transaction commit
-BEGIN;
-INSERT INTO characters VALUES (6, 'Gaara', 89);
-COMMIT;
-SELECT * FROM characters WHERE id = 6;
+-- 8. DELETE with WHERE
+DELETE FROM students WHERE age = 30
+SELECT * FROM students
 
--- primary-key uniqueness is enforced
-INSERT INTO characters VALUES (1, 'Clone', 1);
+-- 9. Crash-recovery demo
+-- (Run this script twice: first time inserts and "crashes" mid-transaction,
+--  second time recovery replays only the committed rows.)
+BEGIN
+INSERT INTO students VALUES (10, 'Might Guy', 30)
+COMMIT
+BEGIN
+INSERT INTO students VALUES (11, 'Orochimaru', 50)
+-- no COMMIT → this row should NOT appear after restart

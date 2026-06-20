@@ -1,38 +1,49 @@
 #pragma once
-#include <cstdint>
-#include <stdexcept>
+// value.h — The two primitive types MiniDB understands: INT and VARCHAR.
+//
+// Every row, index key, and query predicate is built from Value.
+// We use std::variant so the compiler enforces that we always check
+// the active type before reading the payload (no silent UB from bare unions).
 #include <string>
+#include <variant>
 
-// MiniDB supports two column types: INT and VARCHAR (text).
 namespace minidb {
 
-enum class Type { INT, TEXT };
+enum class Type { INT, VARCHAR };
 
-// A single cell value (tagged union of int and string).
 struct Value {
-  Type type = Type::INT;
-  long i = 0;
-  std::string s;
+    Type type;
+    std::variant<int, std::string> data;
 
-  Value() {}
-  Value(long v) : type(Type::INT), i(v) {}
-  Value(const std::string &v) : type(Type::TEXT), s(v) {}
+    // Named constructors make call-sites self-documenting.
+    static Value make_int(int v)           { return {Type::INT,     v}; }
+    static Value make_str(std::string v)   { return {Type::VARCHAR, std::move(v)}; }
 
-  // Compare two values of the same type: -1, 0, or 1.
-  int cmp(const Value &o) const {
-    if (type == Type::INT)
-      return i < o.i ? -1 : (i > o.i ? 1 : 0);
-    return s < o.s ? -1 : (s > o.s ? 1 : 0);
-  }
+    int               as_int() const       { return std::get<int>(data); }
+    const std::string& as_str() const      { return std::get<std::string>(data); }
 
-  std::string str() const { return type == Type::INT ? std::to_string(i) : s; }
+    std::string to_string() const {
+        if (type == Type::INT) return std::to_string(as_int());
+        return as_str();
+    }
+
+    bool operator==(const Value& o) const { return type == o.type && data == o.data; }
+    bool operator!=(const Value& o) const { return !(*this == o); }
+    bool operator< (const Value& o) const {
+        if (type == Type::INT) return as_int() < o.as_int();
+        return as_str() < o.as_str();
+    }
+    bool operator<=(const Value& o) const { return !(o < *this); }
+    bool operator> (const Value& o) const { return  (o < *this); }
+    bool operator>=(const Value& o) const { return !(*this < o); }
 };
 
-// Record id = which page, which slot on that page.
+// A Record ID uniquely identifies a row on disk: which page it lives on
+// and which slot within that page.  The B+ Tree stores RIDs as its leaf payload.
 struct RID {
-  int page = -1;
-  int slot = -1;
-  bool valid() const { return page >= 0 && slot >= 0; }
+    int page_id = -1;
+    int slot    = -1;
+    bool valid() const { return page_id >= 0 && slot >= 0; }
 };
 
 } // namespace minidb

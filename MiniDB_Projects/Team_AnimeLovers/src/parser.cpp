@@ -1,140 +1,264 @@
 #include "parser.h"
+#include <algorithm>
 #include <cctype>
+#include <sstream>
 
 namespace minidb {
 
-const char *op_str(Op o) {
-  switch (o) {
-  case Op::EQ: return "="; case Op::NE: return "!=";
-  case Op::LT: return "<"; case Op::LE: return "<=";
-  case Op::GT: return ">"; case Op::GE: return ">=";
-  }
-  return "?";
-}
+// ── Tokenizer ─────────────────────────────────────────────────────────────────
+// Splits SQL into tokens: words, integer literals, quoted strings, punctuation.
+// We keep it simple: one character at a time, no regex.
 
-namespace {
-struct Tok { std::string text; bool is_str = false, is_num = false; };
-
-std::string upper(std::string s) {
-  for (char &c : s) c = toupper((unsigned char)c);
-  return s;
-}
-
-// Split SQL into tokens (identifiers, numbers, 'strings', operators, punct).
-std::vector<Tok> lex(const std::string &q) {
-  std::vector<Tok> t;
-  size_t i = 0, n = q.size();
-  while (i < n) {
-    char c = q[i];
-    if (isspace((unsigned char)c)) { i++; continue; }
-    if (c == '\'' || c == '"') {
-      char quote = c; std::string s; i++;
-      while (i < n && q[i] != quote) s += q[i++];
-      i++;
-      t.push_back({s, true, false});
-    } else if (isdigit((unsigned char)c) ||
-               (c == '-' && i + 1 < n && isdigit((unsigned char)q[i + 1]))) {
-      std::string s; s += q[i++];
-      while (i < n && isdigit((unsigned char)q[i])) s += q[i++];
-      t.push_back({s, false, true});
-    } else if (isalpha((unsigned char)c) || c == '_') {
-      std::string s;
-      while (i < n && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '.'))
-        s += q[i++];
-      t.push_back({s, false, false});
-    } else if ((c == '<' || c == '>' || c == '!' || c == '=') && i + 1 < n &&
-               q[i + 1] == '=') {
-      t.push_back({std::string() + c + '='}); i += 2;
-    } else {
-      t.push_back({std::string(1, c)}); i++;
-    }
-  }
-  return t;
-}
-
-// Recursive-descent parser over the token list.
-struct P {
-  std::vector<Tok> t; size_t p = 0;
-  Tok &cur() { return t[p]; }
-  bool end() { return p >= t.size(); }
-  bool kw(const std::string &k) { return !end() && upper(cur().text) == k; }
-  bool eat_kw(const std::string &k) { if (kw(k)) { p++; return true; } return false; }
-  void expect_kw(const std::string &k) { if (!eat_kw(k)) throw SqlError("expected " + k); }
-  bool eat(const std::string &s) { if (!end() && cur().text == s) { p++; return true; } return false; }
-  void expect(const std::string &s) { if (!eat(s)) throw SqlError("expected '" + s + "'"); }
-  std::string ident() { if (end()) throw SqlError("expected name"); return t[p++].text; }
-
-  Value literal() {
-    if (end()) throw SqlError("expected value");
-    Tok x = t[p++];
-    if (x.is_num) return Value((long)std::stol(x.text));
-    if (x.is_str) return Value(x.text);
-    throw SqlError("expected literal, got '" + x.text + "'");
-  }
-  Op oper() {
-    std::string s = t[p++].text;
-    if (s == "=") return Op::EQ; if (s == "!=" || s == "<>") return Op::NE;
-    if (s == "<") return Op::LT; if (s == "<=") return Op::LE;
-    if (s == ">") return Op::GT; if (s == ">=") return Op::GE;
-    throw SqlError("bad operator '" + s + "'");
-  }
-  std::vector<Cond> where() {
-    std::vector<Cond> cs;
-    if (!eat_kw("WHERE")) return cs;
-    do { Cond c; c.col = ident(); c.op = oper(); c.val = literal(); cs.push_back(c); }
-    while (eat_kw("AND"));
-    return cs;
-  }
-
-  Stmt parse() {
-    Stmt s;
-    if (eat_kw("CREATE")) { expect_kw("TABLE"); s.kind = Kind::CREATE; return create(s); }
-    if (eat_kw("INSERT")) { expect_kw("INTO"); s.kind = Kind::INSERT; return insert(s); }
-    if (eat_kw("SELECT")) { s.kind = Kind::SELECT; return select(s); }
-    if (eat_kw("DELETE")) { expect_kw("FROM"); s.kind = Kind::DELETE; s.table = ident(); s.where = where(); return s; }
-    if (eat_kw("BEGIN")) { s.kind = Kind::BEGIN; return s; }
-    if (eat_kw("COMMIT")) { s.kind = Kind::COMMIT; return s; }
-    if (eat_kw("ABORT") || eat_kw("ROLLBACK")) { s.kind = Kind::ABORT; return s; }
-    throw SqlError("unknown statement");
-  }
-  Stmt create(Stmt s) {
-    s.table = ident(); expect("(");
-    do {
-      ColDef c; c.name = ident();
-      std::string ty = upper(ident());
-      c.type = (ty == "INT" || ty == "INTEGER") ? Type::INT : Type::TEXT;
-      if (eat("(")) { literal(); expect(")"); } // ignore VARCHAR(n)
-      if (eat_kw("PRIMARY")) { expect_kw("KEY"); c.pk = true; }
-      s.cols.push_back(c);
-    } while (eat(","));
-    expect(")");
-    return s;
-  }
-  Stmt insert(Stmt s) {
-    s.table = ident(); expect_kw("VALUES"); expect("(");
-    do { s.values.push_back(literal()); } while (eat(","));
-    expect(")");
-    return s;
-  }
-  Stmt select(Stmt s) {
-    if (eat("*")) s.star = true;
-    else do { s.select_cols.push_back(ident()); } while (eat(","));
-    expect_kw("FROM");
-    s.table = ident();
-    if (eat_kw("JOIN")) {
-      s.has_join = true; s.join_table = ident();
-      expect_kw("ON"); s.join_left = ident(); expect("="); s.join_right = ident();
-    }
-    s.where = where();
-    return s;
-  }
+struct Token {
+    enum Kind { WORD, INT_LIT, STR_LIT, PUNCT, END } kind;
+    std::string text;
+    int         ival = 0;
 };
-} // namespace
 
-Stmt parse_sql(const std::string &sql) {
-  P p; p.t = lex(sql);
-  if (p.t.empty()) throw SqlError("empty statement");
-  return p.parse();
+static std::vector<Token> tokenize(const std::string& sql) {
+    std::vector<Token> toks;
+    size_t i = 0;
+
+    while (i < sql.size()) {
+        char c = sql[i];
+
+        if (std::isspace(c)) { i++; continue; }
+
+        if (c == '\'') {
+            // Single-quoted string literal.
+            std::string s;
+            i++;
+            while (i < sql.size() && sql[i] != '\'') s += sql[i++];
+            if (i < sql.size()) i++;  // consume closing quote
+            toks.push_back({Token::STR_LIT, s});
+            continue;
+        }
+
+        if (std::isdigit(c) || (c == '-' && i + 1 < sql.size() && std::isdigit(sql[i+1]))) {
+            std::string n;
+            if (c == '-') { n += c; i++; }
+            while (i < sql.size() && std::isdigit(sql[i])) n += sql[i++];
+            toks.push_back({Token::INT_LIT, n, std::stoi(n)});
+            continue;
+        }
+
+        if (std::isalpha(c) || c == '_') {
+            std::string w;
+            while (i < sql.size() && (std::isalnum(sql[i]) || sql[i] == '_' || sql[i] == '.'))
+                w += sql[i++];
+            // Normalize keywords to uppercase for case-insensitive matching.
+            std::string upper = w;
+            for (char& ch : upper) ch = static_cast<char>(std::toupper(ch));
+            toks.push_back({Token::WORD, upper});
+            // Keep original text as well for identifiers (column / table names).
+            // We store the uppercased version; since our identifiers are
+            // case-insensitive anyway this is fine.
+            continue;
+        }
+
+        // Single-character punctuation: ( ) , = ! < > *
+        toks.push_back({Token::PUNCT, std::string(1, c)});
+        i++;
+    }
+
+    toks.push_back({Token::END, ""});
+    return toks;
+}
+
+// ── Parser state ──────────────────────────────────────────────────────────────
+
+struct Parser {
+    std::vector<Token> tokens;
+    int pos = 0;
+
+    Token& cur()  { return tokens[pos]; }
+    Token& peek(int offset = 1) { return tokens[pos + offset]; }
+
+    void advance() { if (cur().kind != Token::END) pos++; }
+
+    // Consume a token if it matches expected text; throw otherwise.
+    void expect(const std::string& text) {
+        if (cur().text != text)
+            throw ParseError("Expected '" + text + "', got '" + cur().text + "'");
+        advance();
+    }
+
+    std::string word() {
+        if (cur().kind != Token::WORD)
+            throw ParseError("Expected identifier, got '" + cur().text + "'");
+        std::string w = cur().text;
+        advance();
+        return w;
+    }
+
+    bool at(const std::string& text) { return cur().text == text; }
+
+    bool try_consume(const std::string& text) {
+        if (cur().text == text) { advance(); return true; }
+        return false;
+    }
+
+    // Parse a single value literal (INT or VARCHAR).
+    Value value_literal() {
+        if (cur().kind == Token::INT_LIT) {
+            int v = cur().ival; advance();
+            return Value::make_int(v);
+        }
+        if (cur().kind == Token::STR_LIT) {
+            std::string v = cur().text; advance();
+            return Value::make_str(std::move(v));
+        }
+        throw ParseError("Expected value literal, got '" + cur().text + "'");
+    }
+
+    // Parse a comparison operator.
+    Op parse_op() {
+        std::string s = cur().text;
+        advance();
+        if (s == "=")  return Op::EQ;
+        if (s == "!=") return Op::NE;
+        if (s == "<>") return Op::NE;
+        if (s == "<")  {
+            if (cur().text == "=") { advance(); return Op::LE; }
+            return Op::LT;
+        }
+        if (s == ">")  {
+            if (cur().text == "=") { advance(); return Op::GE; }
+            return Op::GT;
+        }
+        if (s == "!" && cur().text == "=") { advance(); return Op::NE; }
+        throw ParseError("Expected comparison operator, got '" + s + "'");
+    }
+
+    // Parse one WHERE condition: col OP literal
+    Cond parse_cond() {
+        Cond c;
+        c.col = cur().text; advance();     // may be "table.col"
+        // Handle two-char ops like != <= >=
+        if ((cur().text == "!" || cur().text == "<" || cur().text == ">") &&
+            peek().text == "=") {
+            std::string combined = cur().text + "=";
+            advance(); advance();
+            if (combined == "!=") c.op = Op::NE;
+            else if (combined == "<=") c.op = Op::LE;
+            else c.op = Op::GE;
+        } else {
+            c.op = parse_op();
+        }
+        c.val = value_literal();
+        return c;
+    }
+
+    // Parse a comma-separated WHERE clause (just AND for simplicity).
+    std::vector<Cond> parse_where() {
+        std::vector<Cond> conds;
+        if (!try_consume("WHERE")) return conds;
+        conds.push_back(parse_cond());
+        while (try_consume("AND")) conds.push_back(parse_cond());
+        return conds;
+    }
+};
+
+// ── Statement parsers ─────────────────────────────────────────────────────────
+
+static Stmt parse_create(Parser& p) {
+    Stmt s; s.kind = Kind::CREATE;
+    s.table = p.word();
+    p.expect("(");
+    while (true) {
+        ColDef cd;
+        cd.name = p.word();
+        if      (p.cur().text == "INT")     { cd.type = Type::INT;     p.advance(); }
+        else if (p.cur().text == "VARCHAR") { cd.type = Type::VARCHAR; p.advance(); }
+        else throw ParseError("Unknown type: " + p.cur().text);
+
+        if (p.try_consume("PRIMARY")) {
+            p.expect("KEY");
+            cd.pk = true;
+        }
+        s.cols.push_back(cd);
+        if (!p.try_consume(",")) break;
+    }
+    p.expect(")");
+    return s;
+}
+
+static Stmt parse_insert(Parser& p) {
+    Stmt s; s.kind = Kind::INSERT;
+    p.expect("INTO");
+    s.table = p.word();
+    p.expect("VALUES");
+    p.expect("(");
+    while (true) {
+        s.values.push_back(p.value_literal());
+        if (!p.try_consume(",")) break;
+    }
+    p.expect(")");
+    return s;
+}
+
+static Stmt parse_select(Parser& p) {
+    Stmt s; s.kind = Kind::SELECT;
+
+    // Column list or *
+    if (p.try_consume("*")) {
+        s.star = true;
+    } else {
+        do {
+            s.sel_cols.push_back(p.cur().text);
+            p.advance();
+        } while (p.try_consume(","));
+    }
+
+    p.expect("FROM");
+    s.table = p.word();
+
+    // Optional JOIN
+    if (p.try_consume("JOIN")) {
+        s.has_join   = true;
+        s.join_table = p.word();
+        p.expect("ON");
+        // ON t1.col = t2.col
+        s.join_left  = p.cur().text; p.advance();
+        p.expect("=");
+        s.join_right = p.cur().text; p.advance();
+    }
+
+    s.where = p.parse_where();
+    return s;
+}
+
+static Stmt parse_delete(Parser& p) {
+    Stmt s; s.kind = Kind::DELETE;
+    p.expect("FROM");
+    s.table = p.word();
+    s.where = p.parse_where();
+    return s;
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────────
+
+Stmt parse(const std::string& sql) {
+    Parser p;
+    p.tokens = tokenize(sql);
+
+    Stmt s;
+
+    // EXPLAIN prefix
+    bool explain = p.try_consume("EXPLAIN");
+
+    std::string kw = p.word();
+
+    if      (kw == "CREATE") { p.expect("TABLE"); s = parse_create(p); }
+    else if (kw == "INSERT") { s = parse_insert(p); }
+    else if (kw == "SELECT") { s = parse_select(p); s.explain = explain; }
+    else if (kw == "DELETE") { s = parse_delete(p); }
+    else if (kw == "BEGIN")  { s.kind = Kind::BEGIN; }
+    else if (kw == "COMMIT") { s.kind = Kind::COMMIT; }
+    else if (kw == "ABORT")  { s.kind = Kind::ABORT; }
+    else throw ParseError("Unknown statement: " + kw);
+
+    return s;
 }
 
 } // namespace minidb

@@ -1,78 +1,171 @@
-# MiniDB Architecture
+# MiniDB — System Architecture
 
-MiniDB is a single-node relational engine built bottom-up. This document maps the
-layers and shows how a query flows through them.
-
-## Layers
+## Component Map
 
 ```
-              ┌──────────────────────────────────────────┐
-  SQL text ──▶│ Parser            (parser.cpp)            │  -> AST (Stmt)
-              ├──────────────────────────────────────────┤
-              │ Optimizer         (engine.cpp)            │  -> access path
-              ├──────────────────────────────────────────┤
-              │ Executor          (engine.cpp)            │
-              │   seq scan / index scan / filter /        │
-              │   projection / nested-loop join           │
-              └───┬──────────────┬──────────────┬─────────┘
-            locks │       index  │         data │
-                  ▼              ▼              ▼
-        ┌──────────────┐ ┌────────────┐ ┌──────────────┐
-        │ LockManager  │ │  B+Tree    │ │    Heap       │
-        │ (strict 2PL) │ │ (pk index) │ │ (slotted pg)  │
-        └──────────────┘ └────────────┘ └──────┬───────┘
-                                               ▼
-                                       ┌────────────────┐
-                                       │  BufferPool LRU │
-                                       └───────┬─────────┘
-                                               ▼
-                                       ┌────────────────┐
-                                       │  DiskManager    │  (.db pages)
-                                       └────────────────┘
-
-  Durability:  transactions ─▶ WAL (.wal, command logging) ─▶ recovery on boot
+┌─────────────────────────────────────────────────────────────────────┐
+│                          src/main.cpp                               │
+│                     REPL / batch runner                             │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ SQL string
+                               ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         src/parser.cpp                              │
+│   Tokenizer ──► Recursive-descent parser ──► Stmt (flat AST)       │
+│   Supports: CREATE / INSERT / SELECT / DELETE / BEGIN / COMMIT /    │
+│             ABORT / EXPLAIN                                         │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ Stmt
+                               ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         src/engine.cpp                              │
+│                         Database::execute()                         │
+│                                                                     │
+│   ┌──────────────┐    ┌────────────────┐    ┌─────────────────────┐ │
+│   │  Catalog     │    │   Optimizer    │    │    Executor         │ │
+│   │  (in-memory  │    │  cost_model()  │    │  exec_scan()        │ │
+│   │   map of     │───►│  → Plan        │───►│  do_insert()        │ │
+│   │   tables)    │    │  (SeqScan |    │    │  do_select()        │ │
+│   └──────────────┘    │  IndexScan)    │    │  do_delete()        │ │
+│                       └────────────────┘    │  do_txn()           │ │
+│                                             └──────────┬──────────┘ │
+└──────────────────────────────────────────────┬─────────┼────────────┘
+                                               │ WAL     │
+                               ┌───────────────┘         │
+                               ▼                         │
+                       ┌──────────────┐                  │
+                       │  .wal file   │                  │
+                       └──────────────┘                  │
+                                                         ▼
+┌────────────────────────────────────┐   ┌───────────────────────────────┐
+│       src/transaction.cpp          │   │       src/bplustree.cpp        │
+│                                    │   │                               │
+│  LockManager (strict 2PL)          │   │  B+ Tree index (in-memory)    │
+│  ┌──────────────────────────────┐  │   │  ┌─────────────────────────┐  │
+│  │ LockEntry per row key        │  │   │  │ Internal nodes:         │  │
+│  │   shared_holders: set<Txn*>  │  │   │  │   keys + child pointers │  │
+│  │   excl_holder:   Txn*        │  │   │  │                         │  │
+│  │   cv: condition_variable     │  │   │  │ Leaf nodes:             │  │
+│  └──────────────────────────────┘  │   │  │   (key, RID) pairs      │  │
+│                                    │   │  │   next ──► next leaf     │  │
+│  MvccStore (Track B, benchmark)    │   │  └─────────────────────────┘  │
+│  ┌──────────────────────────────┐  │   │                               │
+│  │ Version chains per key       │  │   │  search() / range() / insert()│
+│  │   commit_ts / deleted / val  │  │   │  erase()                      │
+│  └──────────────────────────────┘  │   └───────────────────────────────┘
+└────────────────────────────────────┘
+                                                         │ RID
+                                                         ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         src/storage.cpp                             │
+│                                                                     │
+│   Heap                                                              │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │ list of page_ids  ──► find_or_alloc() ──► insert/fetch/scan │   │
+│   └────────────────────────────┬────────────────────────────────┘   │
+│                                │ page_id                             │
+│                                ▼                                     │
+│   BufferPool (64 frames, LRU)                                       │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │  LRU list: [MRU ... LRU]                                    │   │
+│   │  Hash map: page_id → frame index                            │   │
+│   │  fetch(page_id) → pins frame (prevents eviction)           │   │
+│   │  unpin(page_id, dirty) → marks dirty, allows eviction      │   │
+│   └────────────────────────────┬────────────────────────────────┘   │
+│                                │ read / write                        │
+│                                ▼                                     │
+│   DiskManager                                                       │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │  fstream on .db file                                        │   │
+│   │  seek(page_id * PAGE_SIZE) ──► read/write 4096 bytes        │   │
+│   └─────────────────────────────────────────────────────────────┘   │
+│                                │                                     │
+│                                ▼                                     │
+│                           .db file                                   │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
-## Storage
+## Page Format (4 096 bytes)
 
-- **DiskManager** reads/writes fixed 4 KB pages; page `p` lives at byte
-  `p * 4096`.
-- **BufferPool** pins pages in memory with **LRU** eviction; dirty pages are
-  written back on eviction/flush.
-- **Heap** stores a table as a linked list of **slotted pages**. Each page keeps
-  a slot directory `{offset, size}`; records grow down from the end and deletes
-  leave a `size = -1` tombstone.
+```
+Byte 0        Byte 3
+  ┌────────────────────────────────────────────────────────────────────┐
+  │ slot_count (int32)                                                 │
+  ├────────────────────────────────────────────────────────────────────┤
+  │ free_top   (int32)  — offset to top of unused region              │
+  ├────────────────────────────────────────────────────────────────────┤
+  │ slot[0]: offset (int32) | length (int32)                          │ ←8B
+  │ slot[1]: offset (int32) | length (int32)                          │
+  │   ...   length == -1 means tombstone (deleted)                    │
+  │                                                                    │
+  │           ← free space →                                          │
+  │                                                                    │
+  │                           record N  (pipe-delimited, var-length)  │
+  │                           record 2                                 │
+  │                           record 1  ← free_top initially          │
+  └────────────────────────────────────────────────────────────────────┘
+                                                               Byte 4095
+```
 
-## Indexing
+Slots grow from the front; records grow from the back.  A page is full when
+`free_top - needed_bytes < 8 + (slot_count+1)*8`.
 
-A **B+Tree** maps a primary-key `Value` to a `RID = (page, slot)`. Internal nodes
-route searches; leaves are linked for range scans. Insert splits full nodes;
-delete is lazy (removes the entry without rebalancing — acceptable for this MVP).
+## B+ Tree Node Layout
 
-## Query pipeline (example: `SELECT name FROM users WHERE id = 5`)
+```
+Internal node:
+  keys:     [ k0 | k1 | k2 ]          (3 keys)
+  children: [ c0 | c1 | c2 | c3 ]     (4 children)
+            all keys in c0 < k0
+            k0 ≤ all keys in c1 < k1
+            k1 ≤ all keys in c2 < k2
+            k2 ≤ all keys in c3
 
-1. **Parser** builds a `Stmt` (project `name`, table `users`, predicate `id = 5`).
-2. **Optimizer** sees equality on the primary key and picks an index point
-   lookup over a sequential scan.
-3. **Executor** searches the B+Tree for `5`, fetches the row through the buffer
-   pool, takes a shared lock `users:5`, filters, and projects `name`.
-4. On auto-commit the transaction commits and its locks are released.
+Leaf node:
+  keys: [ k0 | k1 | k2 ]
+  rids: [ r0 | r1 | r2 ]    each ri = {page_id, slot}
+  next: ──────────────────────► next leaf node
+```
 
-## Concurrency control
+## WAL Record Sequence
 
-- **Strict 2PL (core).** Shared/exclusive locks on `table:pk`; all locks released
-  at commit/abort. Deadlocks are resolved by a wait timeout that aborts a victim,
-  which the engine turns into a rollback (the caller may retry).
-- **MVCC (Track B).** Each key holds a chain of committed versions stamped with a
-  commit timestamp. A transaction reads versions `<= read_ts` (its start
-  snapshot), so reads never lock. Writers abort on write-write conflict
-  (first-committer-wins). See `benchmark.cpp` and the README for measured impact.
+```
+BEGIN    1
+INSERT   1  students  1  1|Naruto|17     ← WAL written BEFORE heap modify
+INSERT   1  students  2  2|Sasuke|17
+COMMIT   1                               ← flush before returning OK
+BEGIN    2
+INSERT   2  students  99  99|Ghost|0
+ABORT    2                               ← undo log replays in reverse; then flush
+```
 
-## Recovery
+Recovery reads the WAL in two passes:
+- Pass 1: collect committed txn IDs → {1}
+- Pass 2: replay CREATE (always) + INSERT/DELETE only if txnid ∈ committed set
 
-MiniDB uses **command logging**. Each statement appends a logical record to the
-WAL (`BEGIN/INSERT/DELETE/COMMIT/ABORT/CREATE`), forced to disk on commit. On
-startup the heap is rebuilt and the WAL replayed, redoing only committed
-transactions; uncommitted ones are skipped. This guarantees committed data
-survives a crash without needing physical undo. In-session `ABORT` uses a
-per-transaction undo log for immediate rollback.
+## Lock Compatibility Matrix (2PL)
+
+```
+              Holder: NONE   Holder: S    Holder: X
+Request S  :    OK           OK           WAIT
+Request X  :    OK           WAIT         WAIT
+```
+
+Waiting has a 150 ms deadline.  Timeout → `DeadlockError` → caller aborts.
+
+## MVCC Version Chain
+
+```
+Key 42 version chain (newest first):
+
+  ┌─────────────────────┐     ┌─────────────────────┐
+  │ commit_ts = 7       │     │ commit_ts = 3        │
+  │ deleted   = false   │ ──► │ deleted   = false    │ ──► nullptr
+  │ val       = "alice" │     │ val       = "Adam"   │
+  └─────────────────────┘     └─────────────────────┘
+
+A reader with read_ts = 5 sees the version with commit_ts = 3 (first ≤ 5).
+A reader with read_ts = 9 sees the version with commit_ts = 7.
+A writer commits a new version only if no commit_ts > read_ts exists
+(first-committer-wins conflict check).
+```

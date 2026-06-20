@@ -1,30 +1,34 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.16)
 project(MiniDB CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release)
-endif()
-set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 
-find_package(Threads REQUIRED)
-include_directories(src)
+# Warn aggressively; the code should be clean.
+add_compile_options(-Wall -Wextra -Wpedantic)
 
-# Core engine (everything except entry points).
-add_library(minidb_core
-  src/storage.cpp src/bplustree.cpp src/parser.cpp
-  src/transaction.cpp src/engine.cpp)
-target_link_libraries(minidb_core PUBLIC Threads::Threads)
+# --- Source files shared by all targets ---
+set(MINIDB_SRC
+    src/storage.cpp
+    src/bplustree.cpp
+    src/parser.cpp
+    src/transaction.cpp
+    src/engine.cpp
+)
 
-add_executable(minidb src/main.cpp)
-target_link_libraries(minidb PRIVATE minidb_core)
+# --- Interactive shell ---
+add_executable(minidb src/main.cpp ${MINIDB_SRC})
 
-add_executable(minidb_tests tests/test.cpp)
-target_link_libraries(minidb_tests PRIVATE minidb_core)
+# --- Test suite ---
+add_executable(minidb_tests tests/test.cpp ${MINIDB_SRC})
 
-add_executable(benchmark benchmark.cpp)
-target_link_libraries(benchmark PRIVATE minidb_core)
+# --- Benchmark (2PL vs MVCC) ---
+add_executable(benchmark benchmarks/benchmark.cpp ${MINIDB_SRC})
 
-enable_testing()
-add_test(NAME minidb_tests COMMAND minidb_tests)
+# All three targets need the source directory on the include path.
+foreach(t minidb minidb_tests benchmark)
+    target_include_directories(${t} PRIVATE src)
+    # Link pthreads — used by the benchmark and transaction layer.
+    find_package(Threads REQUIRED)
+    target_link_libraries(${t} PRIVATE Threads::Threads)
+endforeach()
