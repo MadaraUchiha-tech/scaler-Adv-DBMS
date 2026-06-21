@@ -15,10 +15,9 @@ without copying or adapting any existing database source code.
 |---------------|--------------|-------------------------------------------|-------------------|
 | Navjeet Singh | 24BCS10281   | navjeet.24bcs10281@sst.scaler.com         | MadaraUchiha-tech |
 | Aadi          | 24BCS10167   | aadi.24bcs10167@sst.scaler.com            | ARRY7686          |
-| Kavya Dhyani  | _to confirm_ | kavyadhyani10@gmail.com                   | KavyaDhyani       |
-| Yash          | _to confirm_ | yashisyash13112004@gmail.com              | heavycoderyash    |
+| Kavya Dhyani  | 24BCS10216 | kavyadhyani10@gmail.com                   | KavyaDhyani       |
+| Yash          | 24BCS10291 | yashisyash13112004@gmail.com              | heavycoderyash    |
 
-> Fill the two roll numbers / Scaler emails marked _to confirm_ before submitting.
 
 ---
 
